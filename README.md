@@ -105,17 +105,18 @@ O token muda a cada troca de empresa, então o login é em dois passos:
 | `iniciar_login_ipaas` | Abre o navegador para login manual; orienta a selecionar a empresa e chamar `confirmar_empresa`. |
 | `confirmar_empresa` | Captura e valida a sessão após a seleção da empresa; fecha o navegador. |
 | `status_sessao` | Valida a sessão contra a API e retorna o estado (sem expor o token). |
-| `analisar_mensagem_erro` | Estrutura um log/payload de erro; destaca status, errorStack, message, messageId. Não exige sessão. |
+| `analisar_mensagem_erro` | Estrutura um log/payload de erro; destaca status, errorStack, message, messageId e classifica o erro (`errorType`). Mascara tokens, senhas e e-mails. Não exige sessão. |
 | `listar_fluxos` | Lista integrações (id, diagramId, nome, status). Suporta `pageSize` (padrão 200). |
 | `listar_filtros_disponiveis` | Lista integrações e projetos usáveis como filtro (`integrationIds`, `projectIds`). Busca por nome via `search`; teto por tipo (`limit`, padrão 50). |
-| `listar_mensagens` | Amostra de mensagens do Monitor por período, status, `integrationIds`, `projectIds` e `sourceTypes`. Teto de 100/chamada; pagina por janela de tempo (`nextWindow`). |
-| `detalhar_mensagem` | Detalhe de uma mensagem por id (status, tempos, componentes, erro). Distingue DONE de ERROR. |
-| `detalhar_steps` | Steps de execução de uma mensagem; destaca o componente e o erro, sem expor headers sensíveis. |
-| `resumir_erros` | Agrega os erros do período por componente/fluxo, com contagem ordenada. Varre internamente em lotes de ≤100/request; use `incluirFilhas=true` para incluir as filhas (SPLITTED). |
+| `listar_mensagens` | Amostra de mensagens do Monitor por período, status, `integrationIds`, `projectIds` e `sourceTypes`. Sem `status`, traz todos. Teto de 100/chamada; pagina por janela de tempo (`nextWindow`). |
+| `detalhar_mensagem` | Detalhe de uma mensagem por id (status, tempos, componentes, erro). Distingue DONE de ERROR; em erro traz `errorType`. Payload e stack com segredos mascarados. |
+| `detalhar_steps` | Steps de execução com `durationMs`, step mais lento e `http` (CamelHttpMethod/Uri/Path/Query, Content-Type, código de resposta). No step com erro: `errorType`, `input` e `previousOutput`, limpos e cortados. Authorization nunca é exposto. |
+| `resumir_erros` | Agrega os erros do período por componente/fluxo, com contagem ordenada. Nos 5 maiores grupos abre `amostras` mensagens (padrão 1, máx. 3) e traz 1ª linha, `errorType` e variantes. Varre em lotes de ≤100/request; `incluirFilhas=true` inclui as filhas (SPLITTED). |
 | `listar_mensagens_filhas` | Mensagens filhas (SPLITTED) de uma mensagem original (`originMessageId`). |
 | `resumo_por_status` | Contagem de mensagens por status num período (barato, sem baixar as mensagens). Inclui filhas (ORIGINAL+SPLITTED). |
 | `panorama_saude` | Panorama proativo de saúde combinando `/metrics/commons`, `/messages/status` e `/metrics/diagrams-transactions`; inclui mensagens filhas (SPLITTED) por padrão. Compara erros com filhas vs só ORIGINAL e recomenda aprofundar quando a razão ≥ 1.5. |
-| `avaliar_diagrama` | Reconstrói a **planta/topologia** de um diagrama (componentes por tipo/label, caminho a partir do gatilho, sinais de Splitter/Global Error/Diagram Caller) para entender o **fluxo** — não é sobre saúde/erros. Aceita `diagramId`, `integrationId` ou `messageId`. Companheira de `detalhar_steps` (planta + caminho real da execução). Expõe só topologia, nunca `configurations` sensíveis. |
+| `avaliar_diagrama` | Reconstrói a **planta/topologia** de um diagrama (componentes por tipo/label, caminho a partir do gatilho, sinais de Splitter/Global Error/Diagram Caller) para entender o **fluxo** — não é sobre saúde/erros. Aceita `diagramId`, `integrationId` ou `messageId`. Companheira de `detalhar_steps` (planta + caminho real da execução). Cada componente traz `serviceId`/`componentId` e `config` (URL, método, tipo de conta, serviço…); conta (accountId), credenciais, tokens, Authorization e e-mails são omitidos ou mascarados. |
+| `investigar_erro` | A partir do `messageId`, junta numa resposta: detalhe e `errorType`, steps com tempo e http, o step que falhou com `input`/`previousOutput`, o nó do diagrama com a configuração (sem conta nem segredos) e a comparação com a última execução DONE do fluxo (`compararComSucesso`, padrão true, últimos 7 dias). |
 
 > **Teto de amostragem:** leituras de coleção do Monitor têm teto rígido de **100 por chamada**;
 > para amostras maiores, pagine por janela de tempo (campo `nextWindow` na resposta).

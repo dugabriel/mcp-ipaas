@@ -399,6 +399,24 @@ describe("new tools from API mapping", () => {
     expect(out).not.toContain("secret");
   });
 
+  it("detalhar_steps expoe headers Camel HTTP, mascara token na query e nunca Authorization", async () => {
+    const inHeaders =
+      "{Authorization=Bearer abc123, CamelHttpMethod=GET, CamelHttpQuery=Id=&Page=1&PageSize=100&access_token=zzz, " +
+      "CamelHttpUri=https://user:pw@hube.totvs.app/, CamelHttpPath=/api/customers, Content-Type=application/json}";
+    const body = JSON.stringify({ items: [{ status: "DONE", activityLabel: "GET", resourceType: "REST", componentDTO: { id: "c", name: "GET" }, inHeaders }], hasNext: false });
+    const { call } = setup2({ get: async () => ({ status: 200, body }) });
+    const out = await call("detalhar_steps", { integrationId: "i", createdDate: "d", messageId: "m" });
+    const http = JSON.parse(out).steps[0].http;
+    expect(http.CamelHttpMethod).toBe("GET");
+    expect(http.CamelHttpPath).toBe("/api/customers");
+    expect(http.CamelHttpUri).toBe("https://hube.totvs.app/");
+    expect(http.CamelHttpQuery).toBe("Id=&Page=1&PageSize=100&access_token=***");
+    expect(http["Content-Type"]).toBe("application/json");
+    expect(out).not.toContain("Authorization");
+    expect(out).not.toContain("abc123");
+    expect(out).not.toContain("pw@");
+  });
+
   it("listar_mensagens_filhas lists SPLITTED children", async () => {
     const body = JSON.stringify({ items: [{ id: "child-1", status: "DONE", integrationId: "int-1", createdDate: "2026-10-06T20:42:08.621+00:00" }], hasNext: false, total: 1 });
     let requested = "";
@@ -777,9 +795,9 @@ describe("new tools from API mapping", () => {
     // subFlow do splitter e globalError entram em components com scope marcado.
     expect(parsed.components.some((c: any) => c.scope === "splitter:split-1")).toBe(true);
     expect(parsed.components.some((c: any) => c.scope === "globalError")).toBe(true);
-    // arestas via condicao resolvem origem#destino, SEM vazar o conteudo das conditions.
+    // condicoes agora sao legiveis (sem dados de conta)
     expect(parsed.edges.length).toBeGreaterThanOrEqual(1);
-    expect(out).not.toContain("SENSIVEL");
+    expect(out).toContain("SENSIVEL");
   });
 
   it("avaliar_diagrama (topologia com dependencia): DIAGRAM_CALLER + GLOBAL_ERROR", async () => {
@@ -794,7 +812,7 @@ describe("new tools from API mapping", () => {
     expect(parsed.typeCounts).toEqual({ WEBHOOK: 1, DIAGRAM_CALLER: 1, GLOBAL_ERROR: 1 });
   });
 
-  it("avaliar_diagrama NAO vaza configurations (MAIL/REST/JOLT), positions, nem connectionPath", async () => {
+  it("avaliar_diagrama expoe config (url, tipo de conta) mas nao conta, credenciais, e-mails, positions nem connectionPath", async () => {
     const envelope = {
       items: [
         {
@@ -808,7 +826,7 @@ describe("new tools from API mapping", () => {
             start: "webhook-hook-trigger",
             activities: {
               "webhook-hook-trigger": { id: "webhook-hook-trigger", type: "WEBHOOK", label: "Webhook", positions: { x: 10, y: 20 }, connections: { next: ["rest-x"], previous: [] } },
-              "rest-x": { id: "rest-x", type: "REST", label: "chama API", connections: { next: ["jolt-x"], previous: ["webhook-hook-trigger"], connectionPath: "M0,0 L10,10", finalConnections: ["z"] }, configurations: { url: "https://secret-host/api", accountId: "ACCT-9999", headers: { Authorization: "Bearer super-secret-token" } } },
+              "rest-x": { id: "rest-x", type: "REST", label: "chama API", connections: { next: ["jolt-x"], previous: ["webhook-hook-trigger"], connectionPath: "M0,0 L10,10", finalConnections: ["z"] }, configurations: { url: "https://secret-host/api", accountId: "ACCT-9999", accountType: "OAUTH2", inQuery: { key: "AIzaSyD0000000000000000000000000000000_", status: "ok" }, inBody: { text: '{"token": "tok-literal-123"}' }, headers: { Authorization: "Bearer super-secret-token" } } },
               "jolt-x": { id: "jolt-x", type: "JOLT", label: "mapeia", connections: { next: ["mail-x"], previous: ["rest-x"] }, configurations: { spec: "[{\"operation\":\"shift\",\"spec\":{\"a\":\"b\"}}]" } },
               "mail-x": { id: "mail-x", type: "MAIL", label: "notifica", connections: { next: [], previous: ["jolt-x"] }, configurations: { to: "pessoa@empresa.com", subject: "alerta", body: "corpo-sigiloso-do-email" } },
             },
@@ -825,16 +843,20 @@ describe("new tools from API mapping", () => {
     const parsed = JSON.parse(out);
     expect(parsed.typeCounts).toEqual({ WEBHOOK: 1, REST: 1, JOLT: 1, MAIL: 1 });
     // ...mas NADA sensivel vaza.
-    expect(out).not.toContain("configurations");
     expect(out).not.toContain("positions");
     expect(out).not.toContain("connectionPath");
     expect(out).not.toContain("finalConnections");
     expect(out).not.toContain("pessoa@empresa.com");
-    expect(out).not.toContain("corpo-sigiloso-do-email");
-    expect(out).not.toContain("https://secret-host/api");
     expect(out).not.toContain("ACCT-9999");
     expect(out).not.toContain("super-secret-token");
-    expect(out).not.toContain("shift");
+    expect(out).not.toContain("Authorization");
+    const rest = parsed.components.find((c: any) => c.id === "rest-x");
+    expect(rest.config.url).toBe("https://secret-host/api");
+    expect(rest.config.accountType).toBe("OAUTH2");
+    expect(rest.config.accountId).toBeUndefined();
+    expect(rest.config.inQuery).toEqual({ key: "***", status: "ok" });
+    expect(out).not.toContain("AIzaSy");
+    expect(out).not.toContain("tok-literal-123");
   });
 
   it("avaliar_diagrama por messageId resolve diagrama e inclui detalharStepsArgs", async () => {

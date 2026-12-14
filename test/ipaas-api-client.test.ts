@@ -86,6 +86,14 @@ describe("IpaasApiClient.getMessages clamp", () => {
     expect(sp.getAll("sourceTypes")).toEqual(["ORIGINAL", "SPLITTED"]);
   });
 
+  it("sends all statuses when none is given (the API requires status)", async () => {
+    let captured = "";
+    const fetchFn = vi.fn(async (url: string) => { captured = url; return { status: 200, text: async () => "{}" } as any; });
+    const { client } = clientWith(fetchFn);
+    await client.getMessages({ statuses: ["  "] });
+    expect(new URL(captured).searchParams.getAll("status")).toEqual(["DONE", "ERROR", "PROCESSING", "REPROCESSED"]);
+  });
+
   it("passes initialDate=00:00Z through without shifting to Brasilia (03:00Z)", async () => {
     let captured = "";
     const fetchFn = vi.fn(async (url: string) => { captured = url; return { status: 200, text: async () => "[]" } as any; });

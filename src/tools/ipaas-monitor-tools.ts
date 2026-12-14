@@ -20,6 +20,8 @@ import {
   filterByName,
   parseStatusSummary,
 } from "./tool-helpers.js";
+import { sanitizeConfig, sanitizePayload, sanitizeText } from "./sanitize.js";
+import { classifyError, compareWithSuccess, firstLine, normalizeCreatedDate, summarizeSteps } from "./error-analysis.js";
 
 const isoHint = "ISO-8601 com sufixo Z, ex.: 2024-01-01T00:00:00Z";
 // O corte do "dia"/"hoje" no backend do iPaaS e a meia-noite UTC (00:00:00Z), igual a UI do
@@ -38,7 +40,8 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
       description:
         "Analisa um log ou payload de erro do TOTVS iPaaS e retorna uma versao estruturada. Quando o " +
         "conteudo e JSON, extrai e destaca campos de rastreabilidade (status, errorStack, message, messageId). " +
-        "Quando nao e JSON, retorna o texto tratado. Nao exige sessao ativa.",
+        "Quando nao e JSON, retorna o texto tratado. Classifica o erro (errorType) e mascara tokens, senhas " +
+        "e e-mails. Nao exige sessao ativa.",
       inputSchema: { payloadLog: z.string().describe("Log ou payload de erro a analisar (JSON ou texto).") },
     },
     async ({ payloadLog }) => {
@@ -56,19 +59,23 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
           return jsonResponse({
             format: "TEXT",
             message: "O conteudo nao e JSON valido; segue o texto tratado para analise.",
-            text: payloadLog.trim(),
+            errorType: classifyError(payloadLog),
+            text: sanitizeText(payloadLog.trim(), 4000),
           });
         }
+        const clean = sanitizeConfig(parsed, 0, { depth: 8, string: 2000 }) as Record<string, unknown>;
         const highlights: Record<string, unknown> = {};
         for (const field of TRACEABILITY_FIELDS) {
-          const value = textOrUndefined(parsed, field);
+          const value = textOrUndefined(clean, field);
           if (value !== undefined) highlights[field] = value;
         }
+        const errorText = textOrUndefined(parsed, "errorStack") ?? textOrUndefined(parsed, "message");
         return jsonResponse({
           format: "JSON",
           traceabilityFields:
             Object.keys(highlights).length === 0 ? "Nenhum campo conhecido encontrado" : highlights,
-          payload: parsed,
+          errorType: classifyError(typeof errorText === "string" ? errorText : payloadLog),
+          payload: clean,
         });
       } catch (err) {
         return errorResponse("Failed to analyze the error message", err);
@@ -196,7 +203,7 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
     {
       description:
         "Lista uma amostra de mensagens de execucao do Monitor do TOTVS iPaaS por periodo, status e filtros. " +
-        "Exige sessao ativa. Filtros: status (um ou varios: ERROR, DONE, PROCESSING, REPROCESSED), " +
+        "Exige sessao ativa. Filtros: status (um ou varios: ERROR, DONE, PROCESSING, REPROCESSED; sem status, todos), " +
         "integrationIds (filtra por fluxo/integracao), projectIds (filtra por projeto) e sourceTypes " +
         "(ORIGINAL e/ou SPLITTED; padrao ORIGINAL). Quando as datas nao sao informadas, usa a janela padrao " +
         "(ultimas 24h). Teto rigido de 100 por chamada; quando 'truncated' for true, a resposta traz 'nextWindow' " +
@@ -205,7 +212,7 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
         status: z
           .array(z.string())
           .optional()
-          .describe("Status a filtrar (um ou varios): ERROR, DONE, PROCESSING, REPROCESSED."),
+          .describe("Status a filtrar (um ou varios): ERROR, DONE, PROCESSING, REPROCESSED. Sem status, todos."),
         integrationIds: z
           .array(z.string())
           .optional()
@@ -250,7 +257,7 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
           return jsonResponse({
             status: "INVALID_FILTERS",
             httpStatus: 400,
-            message: `O iPaaS rejeitou os filtros (400). Use datas em ${isoHint} e sourceTypes valido; o status e opcional.`,
+            message: `O iPaaS rejeitou os filtros (400). Use datas em ${isoHint} e sourceTypes valido.`,
             detail: summarizeBody(response.body),
           });
         }
@@ -323,7 +330,8 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
       description:
         "Detalha uma mensagem de execucao do Monitor do TOTVS iPaaS pelo seu id, com status, tempo de execucao, " +
         "componentes inicial/final e, quando houver, o errorStack. Distingue execucoes com erro (ERROR) de " +
-        "concluidas (DONE), em que o campo message e o payload enviado, nao um erro. Para entender o " +
+        "concluidas (DONE), em que o campo message e o payload enviado, nao um erro. Em erro, traz errorType " +
+        "(categoria + dica). Tokens, senhas e e-mails sao mascarados. Para entender o " +
         "diagrama/fluxo por tras da mensagem, use avaliar_diagrama (aceita o messageId). Exige sessao ativa. Nunca expoe o token.",
       inputSchema: {
         messageId: z.string().describe("Identificador da mensagem no Monitor do iPaaS, ex.: abc-123."),
@@ -367,13 +375,14 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
         if (failed) {
           // Em execucoes com erro, o campo message e o proprio stack trace.
           const stack = (explicitStack ?? messageField) as string | undefined;
-          result.errorStack = stack ?? null;
-          result.errorSummary = typeof stack === "string" ? stack.split("\n")[0]!.trim() : null;
+          result.errorStack = typeof stack === "string" ? sanitizeText(stack, 4000) : null;
+          result.errorSummary = firstLine(stack);
+          result.errorType = classifyError(stack);
           result.outcome = "ERROR";
           result.analysis =
             "A mensagem terminou em erro. O campo errorStack traz a pilha; use errorSummary (primeira linha) e finalComponent para localizar a causa.";
         } else {
-          result.message = messageField ?? null;
+          result.message = sanitizePayload(messageField, 2000);
           if (status === "DONE") {
             result.outcome = "DONE";
             result.analysis =
@@ -392,9 +401,11 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
     {
       description:
         "Detalha os steps de execucao de uma mensagem do Monitor do TOTVS iPaaS, para localizar em qual " +
-        "componente a execucao falhou. Requer integrationId, createdDate e messageId. ATENCAO: a tool " +
-        "listar_mensagens NAO fornece integrationId nem createdDate; obtenha os tres identificadores na " +
-        "tela do Monitor do iPaaS. Steps sem componentDTO sao sinalizados como incompletos sem quebrar a " +
+        "componente a execucao falhou. Cada step traz durationMs e, quando REST, `http` (CamelHttpMethod/Uri/" +
+        "Path/Query, Content-Type e codigo de resposta; tokens mascarados, Authorization nunca exposto). No step " +
+        "com erro vem errorType (categoria + dica), input (entrada do step) e previousOutput (saida do step " +
+        "anterior), limpos e cortados. Requer integrationId, createdDate e messageId (vem de listar_mensagens). " +
+        "Para tudo de uma vez a partir do messageId, use investigar_erro. Steps sem componentDTO sao sinalizados como incompletos sem quebrar a " +
         "resposta. Para entender a planta/fluxo do diagrama por tras desses steps, use avaliar_diagrama. " +
         "Exige sessao ativa. Nunca expoe o token.",
       inputSchema: {
@@ -429,40 +440,15 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
             text: (response.body ?? "").trim(),
           });
         }
-        let incompleteCount = 0;
-        let errorCount = 0;
-        const steps = arrayItems(root).map((step) => {
-          const status = textOrUndefined(step, "status") ?? null;
-          const isError = String(status).toUpperCase() === "ERROR";
-          if (isError) errorCount++;
-          // Nos campos de header ha dados sensiveis (ex.: Authorization); NAO os expomos.
-          const base: Record<string, unknown> = {
-            activityLabel: textOrUndefined(step, "activityLabel") ?? null,
-            status,
-            resourceType: textOrUndefined(step, "resourceType") ?? null,
-            startDate: textOrUndefined(step, "startDate") ?? null,
-            endDate: textOrUndefined(step, "endDate") ?? null,
-          };
-          // Em steps com erro, a falha costuma vir em outMessage (ex.: <am:fault ...>).
-          if (isError) {
-            const out = textOrUndefined(step, "outMessage");
-            base.error = typeof out === "string" && out.trim() !== "" ? truncate(out.trim(), 600) : null;
-          }
-          const component = step?.componentDTO;
-          if (component === null || component === undefined) {
-            incompleteCount++;
-            base.incomplete = true;
-            base.note = "Step sem componentDTO; detalhes do componente indisponiveis.";
-          } else {
-            base.incomplete = false;
-            base.component = {
-              id: textOrUndefined(component, "id") ?? null,
-              name: textOrUndefined(component, "name") ?? null,
-            };
-          }
-          return base;
+        const summary = summarizeSteps(arrayItems(root));
+        return jsonResponse({
+          count: summary.steps.length,
+          errorCount: summary.errorCount,
+          incompleteCount: summary.incompleteCount,
+          totalDurationMs: summary.totalDurationMs,
+          slowestStep: summary.slowestStep,
+          steps: summary.steps,
         });
-        return jsonResponse({ count: steps.length, errorCount, incompleteCount, steps });
       } catch (err) {
         return errorResponse("Failed to detail the iPaaS message steps", err);
       }
@@ -479,6 +465,8 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
         "a janela usada. Use incluirFilhas=true para incluir tambem as mensagens filhas (SPLITTED) de Splitter " +
         "(padrao FALSE, so ORIGINAL). Quando a varredura atinge o teto de paginas, 'scanComplete' vira false e " +
         "'truncated' true, com dica para estreitar a janela. Quando nao ha datas, usa a janela padrao (ultimas 24h). " +
+        "Nos maiores grupos abre algumas mensagens (amostras) e traz o erro real: 1a linha, errorType " +
+        "(HTTP 4xx/5xx, timeout, conexao, JS, Jolt...) e variantes. " +
         "Se nao houver erros, indica ambiente limpo. Exige sessao ativa. Nunca expoe o token.",
       inputSchema: {
         initialDate: z.string().optional().describe(`Inicio da janela em ${isoHint}. ${relativeDayHint}`),
@@ -488,9 +476,18 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
           .boolean()
           .optional()
           .describe("Inclui as mensagens filhas (SPLITTED) alem das ORIGINAL. Padrao FALSE."),
+        amostras: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_SAMPLES_PER_GROUP)
+          .optional()
+          .describe(
+            `Mensagens abertas por grupo (nos ${SAMPLED_GROUPS} maiores) para ler o erro real. Padrao 1, maximo ${MAX_SAMPLES_PER_GROUP}; 0 desliga.`,
+          ),
       },
     },
-    async ({ initialDate, finalDate, limit, incluirFilhas }) => {
+    async ({ initialDate, finalDate, limit, incluirFilhas, amostras }) => {
       try {
         if (sessionStore.state() !== "ATIVA") return missingSession();
         let parsedInitial: Date | undefined;
@@ -543,14 +540,37 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
             incluiFilhas: incluirFilhas === true,
           });
         }
-        const counts = new Map<string, number>();
+        const groups = new Map<string, { count: number; ids: string[] }>();
         for (const item of items) {
           const key = errorGroupKey(item);
-          counts.set(key, (counts.get(key) ?? 0) + 1);
+          const group = groups.get(key) ?? { count: 0, ids: [] };
+          group.count++;
+          const id = textOrUndefined(item, "id");
+          if (typeof id === "string") group.ids.push(id);
+          groups.set(key, group);
         }
-        const errors = [...counts.entries()]
-          .sort((a, b) => b[1] - a[1])
-          .map(([type, count]) => ({ type, count }));
+        const perGroup = amostras ?? 1;
+        const byErrorType: Record<string, number> = {};
+        const errors: Array<Record<string, unknown>> = [];
+        const sorted = [...groups.entries()].sort((a, b) => b[1].count - a[1].count);
+        for (const [index, [type, group]] of sorted.entries()) {
+          const entry: Record<string, unknown> = { type, count: group.count };
+          if (index < SAMPLED_GROUPS && perGroup > 0) {
+            const samples = await sampleErrors(apiClient, group.ids.slice(0, perGroup));
+            if (samples.length > 0) {
+              entry.samples = samples;
+              const variants = new Map<string, number>();
+              for (const sample of samples) {
+                const category = (sample.errorType as { category: string } | null)?.category ?? "UNKNOWN";
+                byErrorType[category] = (byErrorType[category] ?? 0) + 1;
+                const variant = `${category}: ${sample.errorSummary ?? "-"}`;
+                variants.set(variant, (variants.get(variant) ?? 0) + 1);
+              }
+              entry.variants = [...variants.entries()].map(([variant, count]) => ({ variant, count }));
+            }
+          }
+          errors.push(entry);
+        }
         const truncated = !scan.scanComplete;
         const result: Record<string, unknown> = {
           sampling: true,
@@ -567,6 +587,12 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
             : "Varredura interrompida pelo teto de paginas; o resumo cobre apenas as mensagens ja percorridas.",
           errors,
         };
+        if (Object.keys(byErrorType).length > 0) {
+          result.byErrorTypeInSamples = byErrorType;
+          result.samplesNote =
+            `Os grupos vem do componente final (a listagem nao traz o texto do erro). Nos ${SAMPLED_GROUPS} maiores, ` +
+            `ate ${perGroup} mensagem(ns) foram abertas para ler o erro real; use investigar_erro no messageId para aprofundar.`;
+        }
         if (truncated) {
           result.refineHint =
             "A varredura atingiu o teto de paginas antes de esgotar o periodo. Estreite a janela " +
@@ -858,8 +884,9 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
         "companheira de detalhar_steps: a planta (esta tool) + o caminho real da execucao (detalhar_steps) " +
         "mostram por onde a mensagem passou. Aceita UM identificador (precedencia: diagramId > integrationId > " +
         "messageId): diagramId (versao exata salva), integrationId (versao atual do fluxo) ou messageId (resolve " +
-        "o diagrama a partir do detalhe da mensagem). SEGURANCA: expoe SO a topologia; nunca URLs, specs, headers, " +
-        "credenciais ou e-mails de configuracao. Exige sessao ativa. Nunca expoe o token.",
+        "o diagrama a partir do detalhe da mensagem). Cada componente traz tambem " +
+        "serviceId/componentId e `config` (URL, metodo, tipo de conta, servico etc.). SEGURANCA: a conta " +
+        "(accountId), credenciais, tokens, headers de autenticacao e e-mails sao omitidos/mascarados. Exige sessao ativa. Nunca expoe o token.",
       inputSchema: {
         diagramId: z
           .string()
@@ -968,6 +995,240 @@ export function registerMonitorTools(server: McpServer, deps: ToolDeps): void {
       }
     },
   );
+
+  server.registerTool(
+    "investigar_erro",
+    {
+      description:
+        "Investiga UMA mensagem com erro do Monitor do TOTVS iPaaS a partir do messageId, juntando numa " +
+        "resposta: detalhe (errorSummary, errorType com categoria e dica), steps executados com tempo e http, " +
+        "o PRIMEIRO step que falhou (causa raiz; erros seguintes, como os do Global Error, em otherErrorSteps) com a entrada (input) e a saida do step anterior, o no do diagrama desse step com a " +
+        "configuracao (URL, metodo, tipo de conta...; sem conta e sem segredos) e a comparacao com a ultima " +
+        "execucao DONE do mesmo fluxo (steps nao alcancados, codigo HTTP, URI/query e tempo diferentes). " +
+        "Use depois de listar_mensagens ou resumir_erros. Exige sessao ativa. Nunca expoe o token.",
+      inputSchema: {
+        messageId: z.string().describe("Id da mensagem no Monitor do iPaaS (de listar_mensagens ou resumir_erros)."),
+        compararComSucesso: z
+          .boolean()
+          .optional()
+          .describe(`Compara com a ultima execucao DONE do fluxo nos ultimos ${SUCCESS_LOOKBACK_DAYS} dias. Padrao TRUE.`),
+      },
+    },
+    async ({ messageId, compararComSucesso }) => {
+      try {
+        if (sessionStore.state() !== "ATIVA") return missingSession();
+        if (!messageId || messageId.trim() === "") {
+          return jsonResponse({
+            status: "INVALID_ID",
+            message: "Informe o messageId. Use listar_mensagens (status ERROR) ou resumir_erros para localiza-lo.",
+            nextStep: "listar_mensagens",
+          });
+        }
+        const id = messageId.trim();
+        const warnings: string[] = [];
+
+        const detailResp = await apiClient.get(MESSAGE_DETAIL_PATH + encodeURIComponent(id));
+        if (isUnauthorized(detailResp)) return sessionExpiredOnServer();
+        if (!isOk(detailResp)) return requestFailed(detailResp, "Nao foi possivel obter o detalhe da mensagem.");
+        const detailRoot = tryParseJson(detailResp.body);
+        const detail = Array.isArray(detailRoot) && detailRoot.length > 0 ? detailRoot[0] : detailRoot;
+        if (!detail) {
+          return jsonResponse({ status: "MESSAGE_NOT_FOUND", message: "O detalhe da mensagem nao veio em JSON." });
+        }
+        const status = textOrUndefined(detail, "status") ?? null;
+        const integrationId = textOrUndefined(detail, "integrationId") as string | undefined;
+        const diagramId = textOrUndefined(detail, "diagramId") as string | undefined;
+        const createdDate = normalizeCreatedDate(textOrUndefined(detail, "createdDate"));
+        const stack = (textOrUndefined(detail, "errorStack") ?? textOrUndefined(detail, "message")) as string | undefined;
+        const failed = status === "ERROR";
+
+        const result: Record<string, unknown> = {
+          messageId: id,
+          status,
+          integrationId: integrationId ?? null,
+          diagramId: diagramId ?? null,
+          createdDate: createdDate ?? null,
+          executionTime: textOrUndefined(detail, "executionTime") ?? null,
+          initialComponent: textOrUndefined(detail, "initialComponent") ?? null,
+          finalComponent: textOrUndefined(detail, "finalComponent") ?? null,
+        };
+        if (failed) {
+          result.errorSummary = firstLine(stack);
+          result.errorType = classifyError(stack);
+          result.errorStack = typeof stack === "string" ? sanitizeText(stack, 1500) : null;
+        } else {
+          warnings.push(`A mensagem esta com status ${String(status)}, nao ERROR; a analise mostra o caminho mesmo assim.`);
+        }
+
+        let steps: Array<Record<string, unknown>> = [];
+        if (integrationId && createdDate) {
+          const stepsResp = await apiClient.get(
+            STEPS_PATH + [integrationId, createdDate, id].map((v) => encodeURIComponent(v)).join("/"),
+          );
+          if (isUnauthorized(stepsResp)) return sessionExpiredOnServer();
+          if (isOk(stepsResp)) {
+            const summary = summarizeSteps(arrayItems(tryParseJson(stepsResp.body)));
+            steps = summary.steps;
+            result.totalDurationMs = summary.totalDurationMs;
+            result.slowestStep = summary.slowestStep;
+          } else {
+            warnings.push(`Steps indisponiveis (HTTP ${stepsResp.status}).`);
+          }
+        } else {
+          warnings.push("A mensagem nao traz integrationId/createdDate; steps nao consultados.");
+        }
+
+        const errorSteps = steps.filter((st) => String(st.status).toUpperCase() === "ERROR");
+        const failedStep = errorSteps[0] ?? steps.at(-1);
+        if (errorSteps.length > 1) {
+          result.otherErrorSteps = errorSteps.slice(1).map((st) => ({
+            activityLabel: st.activityLabel,
+            errorType: st.errorType,
+            httpCode: (st.http as Record<string, string> | undefined)?.CamelHttpResponseCode ?? null,
+            error: st.error,
+          }));
+          result.otherErrorStepsNote =
+            "failedStep e o PRIMEIRO step com erro (causa raiz). Os demais vieram depois, em geral no tratamento de erro (Global Error).";
+        }
+        if (failedStep) {
+          result.failedStep = failedStep;
+          if (failed && failedStep.errorType) {
+            const stepType = failedStep.errorType as { category: string };
+            if (stepType.category !== "UNKNOWN") result.errorType = failedStep.errorType;
+          }
+        }
+        result.path = steps.map((st) => ({
+          activityLabel: st.activityLabel,
+          status: st.status,
+          durationMs: st.durationMs,
+          httpCode: (st.http as Record<string, string> | undefined)?.CamelHttpResponseCode ?? null,
+        }));
+
+        if (failedStep && (diagramId || integrationId)) {
+          const flowResp = await apiClient.getDiagramFlow({ diagramId, integrationId });
+          if (isUnauthorized(flowResp)) return sessionExpiredOnServer();
+          const item = isOk(flowResp) ? pickDiagramItem(tryParseJson(flowResp.body)) : undefined;
+          if (item?.flow) {
+            result.diagramName = (textOrUndefined(item, "name") as string | undefined) ?? null;
+            const node = findStepNode(item.flow, failedStep);
+            if (node) result.configuredNode = node;
+            else warnings.push("Nao achei no diagrama o no do step que falhou (label diferente ou versao trocada).");
+          } else {
+            warnings.push("Diagrama indisponivel; configuracao do no nao consultada.");
+          }
+        }
+
+        if (failed && compararComSucesso !== false && integrationId) {
+          const comparison = await compareWithLastSuccess(apiClient, integrationId, createdDate, steps);
+          if (comparison.unauthorized) return sessionExpiredOnServer();
+          if (comparison.result) result.lastSuccess = comparison.result;
+          else if (comparison.warning) warnings.push(comparison.warning);
+        }
+
+        if (warnings.length > 0) result.warnings = warnings;
+        return jsonResponse(result);
+      } catch (err) {
+        return errorResponse("Failed to investigate the iPaaS message error", err);
+      }
+    },
+  );
+}
+
+const SUCCESS_LOOKBACK_DAYS = 7;
+
+async function compareWithLastSuccess(
+  apiClient: ToolDeps["apiClient"],
+  integrationId: string,
+  createdDate: string | undefined,
+  failedSteps: Array<Record<string, unknown>>,
+): Promise<{ result?: Record<string, unknown>; warning?: string; unauthorized?: boolean }> {
+  const reference = createdDate ? new Date(createdDate) : new Date();
+  const base = Number.isNaN(reference.getTime()) ? new Date() : reference;
+  const listResp = await apiClient.getMessages({
+    statuses: ["DONE"],
+    integrationIds: [integrationId],
+    initialDate: new Date(base.getTime() - SUCCESS_LOOKBACK_DAYS * 24 * 3600_000),
+    finalDate: new Date(),
+    limit: 1,
+  });
+  if (isUnauthorized(listResp)) return { unauthorized: true };
+  const last = isOk(listResp) ? arrayItems(tryParseJson(listResp.body))[0] : undefined;
+  const lastId = textOrUndefined(last, "id") as string | undefined;
+  const lastDate = normalizeCreatedDate(textOrUndefined(last, "createdDate"));
+  if (!lastId || !lastDate) {
+    return { warning: `Nenhuma execucao DONE do fluxo nos ultimos ${SUCCESS_LOOKBACK_DAYS} dias para comparar.` };
+  }
+  const stepsResp = await apiClient.get(
+    STEPS_PATH + [integrationId, lastDate, lastId].map((v) => encodeURIComponent(v)).join("/"),
+  );
+  if (isUnauthorized(stepsResp)) return { unauthorized: true };
+  if (!isOk(stepsResp)) return { warning: `Steps da ultima execucao DONE indisponiveis (HTTP ${stepsResp.status}).` };
+  const success = summarizeSteps(arrayItems(tryParseJson(stepsResp.body)));
+  return {
+    result: {
+      messageId: lastId,
+      createdDate: lastDate,
+      totalDurationMs: success.totalDurationMs,
+      path: success.steps.map((st) => ({
+        activityLabel: st.activityLabel,
+        durationMs: st.durationMs,
+        httpCode: (st.http as Record<string, string> | undefined)?.CamelHttpResponseCode ?? null,
+      })),
+      differences: compareWithSuccess(failedSteps, success.steps),
+    },
+  };
+}
+
+function allActivities(flow: any): Record<string, any> {
+  const all: Record<string, any> = {};
+  const add = (activities: unknown) => {
+    if (activities && typeof activities === "object") Object.assign(all, activities);
+  };
+  add(flow?.activities);
+  for (const node of Object.values<any>(flow?.activities ?? {})) {
+    if (node?.type === "SPLIT") add(node?.configurations?.subFlow?.activities);
+  }
+  add(flow?.globalErrorFlow?.activities);
+  return all;
+}
+
+/** No do diagrama que corresponde ao step: mesmo label e, se houver, mesmo componente. */
+function findStepNode(flow: any, step: Record<string, unknown>): Record<string, unknown> | undefined {
+  const label = step.activityLabel;
+  const componentId = (step.component as { id?: unknown } | undefined)?.id;
+  const candidates = Object.entries(allActivities(flow)).filter(([, node]) => nodeLabel(node) === label);
+  const match =
+    candidates.find(([, node]) => componentId && (node?.componentId === componentId || node?.serviceId === componentId)) ??
+    candidates[0];
+  if (!match) return undefined;
+  const [id, node] = match;
+  return {
+    id,
+    type: (textOrUndefined(node, "type") as string | undefined) ?? null,
+    label: nodeLabel(node),
+    config: sanitizeConfig(node?.configurations) ?? null,
+  };
+}
+
+const SAMPLED_GROUPS = 5;
+const MAX_SAMPLES_PER_GROUP = 3;
+
+async function sampleErrors(apiClient: ToolDeps["apiClient"], ids: string[]): Promise<Array<Record<string, unknown>>> {
+  const samples: Array<Record<string, unknown>> = [];
+  for (const id of ids) {
+    let response;
+    try {
+      response = await apiClient.get(MESSAGE_DETAIL_PATH + encodeURIComponent(id));
+    } catch {
+      continue;
+    }
+    if (!isOk(response)) continue;
+    const root = tryParseJson(response.body);
+    const detail = Array.isArray(root) && root.length > 0 ? root[0] : root;
+    const stack = textOrUndefined(detail, "errorStack") ?? textOrUndefined(detail, "message");
+    samples.push({ messageId: id, errorSummary: firstLine(stack), errorType: classifyError(stack) });
+  }
+  return samples;
 }
 
 function errorGroupKey(item: any): string {
@@ -997,9 +1258,8 @@ function truncate(value: string, max: number): string {
 
 // ---------------------------------------------------------------------------
 // avaliar_diagrama — extracao de TOPOLOGIA (planta) do campo `flow` do diagrama.
-// SEGURANCA: estas funcoes leem SOMENTE id/type/label/name/connections e, para o
-// Splitter, `configurations.subFlow` (apenas a topologia do subfluxo). Nunca emitem
-// `configurations` cru, `positions`, `connectionPath` nem `finalConnections`.
+// SEGURANCA: `configurations` so sai via sanitizeConfig (sem conta/credenciais/tokens, e-mails
+// mascarados). Nunca emitimos `positions`, `connectionPath` nem `finalConnections`.
 // ---------------------------------------------------------------------------
 
 // Ids reservados do playbook: nunca contam como orfaos (sao gatilhos/inicio de subfluxos).
@@ -1036,12 +1296,19 @@ function nodeLabel(node: any): string | null {
 function collectComponents(activities: Record<string, any>, scope: string): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   for (const [id, node] of Object.entries(activities)) {
-    out.push({
+    const entry: Record<string, unknown> = {
       id,
       type: (textOrUndefined(node, "type") as string | undefined) ?? null,
       label: nodeLabel(node),
       scope,
-    });
+    };
+    for (const field of ["componentId", "serviceId"]) {
+      const v = textOrUndefined(node, field);
+      if (typeof v === "string") entry[field] = v;
+    }
+    const config = sanitizeConfig(node?.configurations);
+    if (config && typeof config === "object" && Object.keys(config).length > 0) entry.config = config;
+    out.push(entry);
   }
   return out;
 }

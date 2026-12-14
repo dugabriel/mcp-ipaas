@@ -167,9 +167,8 @@ export class IpaasApiClient {
     // sourceTypes repetivel; padrao ORIGINAL quando nao informado.
     const sourceTypes = query.sourceTypes && query.sourceTypes.length > 0 ? query.sourceTypes : ["ORIGINAL"];
     for (const st of sourceTypes) params.append("sourceTypes", st);
-    for (const st of query.statuses ?? []) {
-      if (st && st.trim() !== "") params.append("status", st.trim());
-    }
+    const statuses = (query.statuses ?? []).map((st) => st?.trim()).filter((st): st is string => !!st);
+    for (const st of statuses.length > 0 ? statuses : ALL_STATUSES) params.append("status", st);
     for (const id of query.integrationIds ?? []) {
       if (id && id.trim() !== "") params.append("integrationIds", id.trim());
     }
